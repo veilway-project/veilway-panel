@@ -18,6 +18,12 @@ struct Fake {document: Mutex<Value>, generation: Mutex<u64>, applied: Mutex<Vec<
 
 impl Fake {
 	fn new(document: Value) -> Arc<Self> {Arc::new(Self {document: Mutex::new(document), generation: Mutex::new(1), applied: Mutex::new(Vec::new()), users: Mutex::new(Vec::new()), resets: Mutex::new(Vec::new()), up: AtomicBool::new(true), reset_missing: AtomicBool::new(false), refuse: AtomicBool::new(false), calls: Mutex::new(Vec::new()), trial: Mutex::new(None), confirmed: Mutex::new(0), early: Mutex::new(0), hold: AtomicBool::new(false), cut: AtomicBool::new(false)})}
+	/// The node's operator changes one key. It is a new revision, as on a real node: a push of the panel that read the document before it is refused as stale and reads it again, and does not put the old document back.
+	fn edit(&self, key: &str, value: Value) {
+		let mut generation = self.generation.lock().unwrap();
+		*generation += 1;
+		self.document.lock().unwrap()[key] = value;
+	}
 	fn last(&self) -> Value {self.applied.lock().unwrap().last().cloned().unwrap_or(Value::Null)}
 	fn user_names(&self) -> Vec<String> {self.document.lock().unwrap()["users"].as_array().into_iter().flatten().map(|user| user["name"].as_str().unwrap().to_string()).collect()}
 	fn user(&self, name: &str) -> Value {self.document.lock().unwrap()["users"].as_array().into_iter().flatten().find(|user| user["name"] == name).cloned().unwrap_or(Value::Null)}
@@ -413,7 +419,7 @@ async fn removing_a_node_empties_it_drops_its_link_and_frees_its_addresses_and_a
 		let mut document = panel.world.local.document.lock().unwrap();
 		document["links"].as_array_mut().unwrap().push(json!({"tag": tag, "id": format!("id-{tag}"), "manage": "peer"}));
 	}
-	remote.document.lock().unwrap()["links"] = json!([{"tag": "up", "id": "x", "manage": "by_peer"}, {"tag": "other"}]);
+	remote.edit("links", json!([{"tag": "up", "id": "x", "manage": "by_peer"}, {"tag": "other"}]));
 	panel.call(Method::DELETE, &format!("/p/api/nodes/{two}"), None).await;
 	let emptied = remote.last();
 	assert_eq!(emptied["users"], json!([]));
@@ -479,7 +485,7 @@ async fn a_remote_node_adds_its_profiles_once_it_has_the_device_and_keeps_them_w
 	let panel = Panel::start().await;
 	let (two, remote) = panel.add_node("n2", "Frankfurt", "10.67.0.0/24").await;
 	panel.settle().await;
-	remote.document.lock().unwrap()["public_addresses"] = json!(["192.0.2.20"]);
+	remote.edit("public_addresses", json!(["192.0.2.20"]));
 	panel.app.update_settings(|settings| settings.profiles = vec![profile("main", "192.0.2.10")]).await.unwrap();
 	node::sync(&panel.app, Node(two)).await.unwrap();
 	remote.up.store(false, Ordering::Relaxed);
@@ -575,7 +581,7 @@ async fn a_managed_link_is_offered_and_answered_through_the_api_and_the_node_on_
 async fn a_node_with_no_user_inbound_gets_no_devices_and_still_takes_the_config() {
 	let panel = Panel::start().await;
 	let (_, remote) = panel.add_node("n2", "Frankfurt", "10.67.0.0/24").await;
-	remote.document.lock().unwrap()["inbounds"] = json!([]);
+	remote.edit("inbounds", json!([]));
 	let start = *remote.generation.lock().unwrap();
 	let alice = panel.user("alice", json!({})).await;
 	panel.device(alice).await;
@@ -588,7 +594,7 @@ async fn a_node_with_no_user_inbound_gets_no_devices_and_still_takes_the_config(
 async fn a_remote_node_is_given_only_the_groups_its_config_declares() {
 	let panel = Panel::start().await;
 	let (two, remote) = panel.add_node("n2", "Frankfurt", "10.67.0.0/24").await;
-	remote.document.lock().unwrap()["groups"] = json!(["office"]);
+	remote.edit("groups", json!(["office"]));
 	let alice = panel.user("alice", json!({"groups": ["office", "other"]})).await;
 	panel.device(alice).await;
 	// A sync that is still running when the first settle looks is waited for: a slow runner can need more than one round.
@@ -943,8 +949,8 @@ async fn a_remote_nodes_relays_reach_its_own_profiles_in_a_subscription_and_no_o
 	let panel = Panel::start().await;
 	let (two, remote) = panel.add_node("n2", "Frankfurt", "10.67.0.0/24").await;
 	let (three, other) = panel.add_node("n3", "Oslo", "10.68.0.0/24").await;
-	remote.document.lock().unwrap()["public_addresses"] = json!(["192.0.2.20"]);
-	other.document.lock().unwrap()["public_addresses"] = json!(["192.0.2.30"]);
+	remote.edit("public_addresses", json!(["192.0.2.20"]));
+	other.edit("public_addresses", json!(["192.0.2.30"]));
 	let relay = |name: &str, address: &str| json!({"name": name, "address": address, "enabled": true});
 	panel.app.update_settings(|settings| {
 		settings.profiles = vec![profile("main", "192.0.2.10")];
@@ -1002,7 +1008,7 @@ async fn the_profiles_of_other_nodes_come_by_place_then_id_and_a_global_and_a_ow
 	let (two, first) = panel.add_node("n2", "Frankfurt", "10.67.0.0/24").await;
 	let (three, second) = panel.add_node("n3", "Amsterdam", "10.68.0.0/24").await;
 	panel.settle().await;
-	for remote in [&first, &second] {remote.document.lock().unwrap()["public_addresses"] = json!(["192.0.2.20"]);}
+	for remote in [&first, &second] {remote.edit("public_addresses", json!(["192.0.2.20"]));}
 	panel.app.update_settings(|settings| settings.profiles = vec![profile("a", "192.0.2.10"), profile("b", "192.0.2.10")]).await.unwrap();
 	node::sync(&panel.app, Node(two)).await.unwrap();
 	node::sync(&panel.app, Node(three)).await.unwrap();
