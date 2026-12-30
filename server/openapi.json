@@ -1254,6 +1254,13 @@
               "boolean",
               "null"
             ]
+          },
+          "ws_path": {
+            "description": "vless only, as on create. Left out, the inbound speaks TCP with a certificate of its own.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1347,6 +1354,13 @@
             "description": "vless only: every client carries the Vision flow (`xtls-rprx-vision`). Off when left out.",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "ws_path": {
+            "description": "vless only: WebSocket on this path behind the operator's own web server, which holds the certificate on port 443 and passes the path to `port`. Takes no certificate, no decoy and no Vision. `listen` is a loopback address, 127.0.0.1 when left out, and links name port 443.",
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -4960,7 +4974,7 @@
             "type": "string"
           },
           "security": {
-            "description": "\"tls\" or \"none\".",
+            "description": "\"tls\" or \"none\". A WebSocket inbound has \"none\": the web server in front of it holds the certificate.",
             "type": "string"
           },
           "self_signed": {
@@ -4987,6 +5001,13 @@
           "vision": {
             "description": "Whether the VLESS clients carry the Vision flow.",
             "type": "boolean"
+          },
+          "ws_path": {
+            "description": "The WebSocket path of a vless inbound behind the operator's own web server. Links name that server's port 443.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

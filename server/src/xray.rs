@@ -46,8 +46,10 @@ pub struct XrayInboundOut {
 	/// vless, trojan or shadowsocks.
 	pub protocol: String,
 	pub listen: String, pub port: u16,
-	/// "tls" or "none".
+	/// "tls" or "none". A WebSocket inbound has "none": the web server in front of it holds the certificate.
 	pub security: String,
+	/// The WebSocket path of a vless inbound behind the operator's own web server. Links name that server's port 443.
+	pub ws_path: Option<String>,
 	pub clients: usize,
 	/// The host the links name.
 	pub host: String,
@@ -89,7 +91,7 @@ pub async fn get(State(app): State<Arc<App>>) -> Result<Response, Failure> {
 	let inbounds = document["xray"]["inbounds"].as_array().into_iter().flatten().map(|inbound| {
 		let (tag, listen) = (inbound["tag"].as_str().unwrap_or_default().to_string(), inbound["listen"].as_str().unwrap_or_default().to_string());
 		let own = made.iter().find(|(made, _, _)| *made == tag);
-		XrayInboundOut {protocol: inbound["protocol"].as_str().unwrap_or_default().to_string(), port: listen.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or(0), security: if inbound.get("tls").is_some() {"tls"} else {"none"}.into(), clients: inbound["clients"].as_array().map_or(0, Vec::len), host: own.map(|(_, host, _)| host.clone()).filter(|host| !host.is_empty()).unwrap_or_else(|| node_host.clone()), own_host: own.map_or(String::new(), |(_, host, _)| host.clone()), managed: own.is_some(), certificate_missing: inbound["protocol"] != "shadowsocks" && inbound.get("tls").is_none(), cert: inbound["tls"]["cert"].as_str().map(str::to_string), key: inbound["tls"]["key"].as_str().map(str::to_string), decoy: inbound["decoy"].as_str().map(str::to_string), all_users: all.get(&tag).copied().unwrap_or(true), users: chosen.get(&tag).cloned().unwrap_or_default(), vision: own.is_some_and(|(_, _, vision)| *vision), self_signed: inbound["tls"]["self_signed"] == true, tls_name: inbound["tls"]["name"].as_str().map(str::to_string), pin: pins[&tag].as_str().map(str::to_string), tag, listen}
+		XrayInboundOut {protocol: inbound["protocol"].as_str().unwrap_or_default().to_string(), port: listen.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or(0), security: if inbound.get("tls").is_some() {"tls"} else {"none"}.into(), ws_path: inbound["ws"]["path"].as_str().map(str::to_string), clients: inbound["clients"].as_array().map_or(0, Vec::len), host: own.map(|(_, host, _)| host.clone()).filter(|host| !host.is_empty()).unwrap_or_else(|| node_host.clone()), own_host: own.map_or(String::new(), |(_, host, _)| host.clone()), managed: own.is_some(), certificate_missing: inbound["protocol"] != "shadowsocks" && inbound.get("tls").is_none() && inbound.get("ws").is_none(), cert: inbound["tls"]["cert"].as_str().map(str::to_string), key: inbound["tls"]["key"].as_str().map(str::to_string), decoy: inbound["decoy"].as_str().map(str::to_string), all_users: all.get(&tag).copied().unwrap_or(true), users: chosen.get(&tag).cloned().unwrap_or_default(), vision: own.is_some_and(|(_, _, vision)| *vision), self_signed: inbound["tls"]["self_signed"] == true, tls_name: inbound["tls"]["name"].as_str().map(str::to_string), pin: pins[&tag].as_str().map(str::to_string), tag, listen}
 	}).collect();
 	ok(&XrayOut {installed, release, inbounds})
 }
@@ -115,24 +117,31 @@ pub struct InboundIn {
 	pub name: Option<String>,
 	/// vless only: every client carries the Vision flow (`xtls-rprx-vision`). Off when left out.
 	pub vision: Option<bool>,
+	/// vless only: WebSocket on this path behind the operator's own web server, which holds the certificate on port 443 and passes the path to `port`. Takes no certificate, no decoy and no Vision. `listen` is a loopback address, 127.0.0.1 when left out, and links name port 443.
+	pub ws_path: Option<String>,
 	/// false to serve only the users in `users`. Every user when left out.
 	pub all_users: Option<bool>,
 	/// The ids of the users that get a credential and a link here.
 	pub users: Option<Vec<i64>>,
 }
 
-/// The checks create and edit share: the listen address with the port, the certificate files and the host. Shadowsocks takes no certificate; vless and trojan need both files.
-fn checked(protocol: &str, port: u16, listen: Option<&str>, cert: &Option<String>, key: &Option<String>, self_signed: bool, name: Option<String>, host: Option<String>) -> Result<(String, Option<Value>, String), Failure> {
+/// The checks create and edit share: the listen address with the port, the certificate files, the WebSocket path and the host. Shadowsocks and WebSocket take no certificate; vless and trojan otherwise need both files.
+fn checked(protocol: &str, port: u16, listen: Option<&str>, cert: &Option<String>, key: &Option<String>, self_signed: bool, name: Option<String>, host: Option<String>, ws: Option<&str>) -> Result<(String, Option<Value>, String), Failure> {
 	if port == 0 {return Err(Failure::bad("port is 1 to 65535."))}
-	let listen: IpAddr = listen.unwrap_or("0.0.0.0").parse().map_err(|_| Failure::bad("listen is an IP address."))?;
+	let listen: IpAddr = listen.unwrap_or(if ws.is_some() {"127.0.0.1"} else {"0.0.0.0"}).parse().map_err(|_| Failure::bad("listen is an IP address."))?;
 	let path_ok = |path: &Option<String>| path.as_ref().is_some_and(|path| path.starts_with('/') && path.len() <= 4096 && !path.contains('\0'));
 	let name = name.filter(|name| !name.is_empty());
 	let host_ok = |text: &str| text.len() <= 253 && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-:".contains(&byte));
 	if name.as_ref().is_some_and(|name| !host_ok(name)) {return Err(Failure::bad("name is a domain name or an IP address."))}
 	if name.is_some() && !self_signed {return Err(Failure::bad("name goes with a self-signed certificate."))}
-	let tls = match (protocol == "shadowsocks", self_signed, cert.is_some() || key.is_some()) {
+	if let Some(path) = ws {
+		if protocol != "vless" {return Err(Failure::bad("Only a vless inbound can use WebSocket."))}
+		if !listen.is_loopback() {return Err(Failure::bad("A WebSocket inbound listens on a loopback address such as 127.0.0.1: your own web server holds the certificate and passes the path to it."))}
+		if !path.starts_with('/') || !(12..=256).contains(&path.len()) || !path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._~/-".contains(&byte)) || path.split('/').any(|part| part == "..") {return Err(Failure::bad("ws_path starts with / and is 12 to 256 characters of A-Z a-z 0-9 . _ ~ / and -."))}
+	}
+	let tls = match (protocol == "shadowsocks" || ws.is_some(), self_signed, cert.is_some() || key.is_some()) {
 		(true, false, false) => None,
-		(true, _, _) => return Err(Failure::bad("shadowsocks takes no certificate: it encrypts itself.")),
+		(true, _, _) => return Err(Failure::bad(if ws.is_some() {"A WebSocket inbound takes no certificate: your web server holds it."} else {"shadowsocks takes no certificate: it encrypts itself."})),
 		(false, true, true) => return Err(Failure::bad("a self-signed certificate takes no certificate files.")),
 		(false, true, false) => Some(match name {Some(name) => json!({"self_signed": true, "name": name}), None => json!({"self_signed": true})}),
 		(false, false, _) if path_ok(cert) && path_ok(key) => Some(json!({"cert": cert, "key": key})),
@@ -224,6 +233,8 @@ pub async fn exposure(document: &Value, hosts: &[(String, String, bool)], node_h
 	let mut exposure = Exposure::default();
 	for inbound in document["xray"]["inbounds"].as_array().into_iter().flatten() {
 		let tag = inbound["tag"].as_str().unwrap_or_default();
+		// A WebSocket inbound is behind the operator's web server, which answers a stranger itself.
+		if inbound["ws"].is_object() {continue}
 		// A VLESS inbound with Vision and a decoy answers a stranger as the decoy's web server does, so it gives the address away no more than any web server.
 		if inbound["protocol"] == "vless" && inbound["decoy"].is_string() && hosts.iter().any(|(held, _, vision)| held == tag && *vision) {continue}
 		match bare_host(inbound["listen"].as_str().unwrap_or_default()).parse::<IpAddr>() {
@@ -250,9 +261,9 @@ pub async fn exposure(document: &Value, hosts: &[(String, String, bool)], node_h
 pub async fn create(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, Body(input): Body<InboundIn>) -> Result<Response, Failure> {
 	if !name_ok(&input.tag, false) {return Err(Failure::bad("tag is 1 to 64 characters of a-z, 0-9, dash and underscore, starting with a letter or digit."))}
 	if !PROTOCOLS.contains(&input.protocol.as_str()) {return Err(Failure::bad("protocol is vless, trojan or shadowsocks."))}
-	let (listen, tls, host) = checked(&input.protocol, input.port, input.listen.as_deref(), &input.cert, &input.key, input.self_signed.unwrap_or(false), input.name.clone(), input.host)?;
+	let (listen, tls, host) = checked(&input.protocol, input.port, input.listen.as_deref(), &input.cert, &input.key, input.self_signed.unwrap_or(false), input.name.clone(), input.host, input.ws_path.as_deref())?;
 	let vision = input.vision.unwrap_or(false);
-	if vision && input.protocol != "vless" {return Err(Failure::bad("Only a vless inbound can use Vision."))}
+	if vision && (input.protocol != "vless" || input.ws_path.is_some()) {return Err(Failure::bad("Only a vless inbound with its own certificate can use Vision."))}
 	let users = choice(&app, input.all_users, input.users.clone()).await?.flatten();
 	if app.keys.is_none() {return Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "keys_missing", "The key file is missing."))}
 	if !addon(&app).await.0 {return Err(Failure::new(StatusCode::CONFLICT, "addon_missing", "The Xray add-on is not installed on the node. Run sudo bash veilway.sh addon xray install on the server."))}
@@ -265,6 +276,7 @@ pub async fn create(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>,
 	if let Some(tls) = tls {inbound["tls"] = tls;}
 	let server_key = (input.protocol == "shadowsocks").then(key32);
 	if let Some(key) = &server_key {inbound["server_key"] = json!(key);}
+	else if let Some(path) = &input.ws_path {inbound["ws"] = json!({"path": path});}
 	else {
 		inbound["decoy"] = json!(decoy_ok(input.decoy.clone().or_else(|| node_decoy(&document)))?);
 	}
@@ -332,6 +344,8 @@ pub struct InboundEdit {
 	pub name: Option<String>,
 	/// vless only: whether every client carries the Vision flow. Left as it is when left out. A client app that holds an old link needs the new one.
 	pub vision: Option<bool>,
+	/// vless only, as on create. Left out, the inbound speaks TCP with a certificate of its own.
+	pub ws_path: Option<String>,
 	/// true for every user, false to serve only `users`. The choice stays as it is when both are left out. A user taken out loses their credential here.
 	pub all_users: Option<bool>,
 	pub users: Option<Vec<i64>>,
@@ -343,8 +357,8 @@ pub struct InboundEdit {
 pub async fn edit(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, Path(tag): Path<String>, Body(input): Body<InboundEdit>) -> Result<Response, Failure> {
 	let lookup = tag.clone();
 	let (protocol, old_host) = app.db.call(move |db| -> rusqlite::Result<Option<(String, String)>> {db.query_row("select protocol, host from xray_inbounds where tag = ?", [&lookup], |row| Ok((row.get(0)?, row.get(1)?))).optional()}).await??.ok_or_else(|| Failure::missing("Xray inbound the panel made"))?;
-	let (listen, tls, host) = checked(&protocol, input.port, input.listen.as_deref(), &input.cert, &input.key, input.self_signed.unwrap_or(false), input.name.clone(), input.host)?;
-	if input.vision == Some(true) && protocol != "vless" {return Err(Failure::bad("Only a vless inbound can use Vision."))}
+	let (listen, tls, host) = checked(&protocol, input.port, input.listen.as_deref(), &input.cert, &input.key, input.self_signed.unwrap_or(false), input.name.clone(), input.host, input.ws_path.as_deref())?;
+	if input.vision == Some(true) && (protocol != "vless" || input.ws_path.is_some()) {return Err(Failure::bad("Only a vless inbound with its own certificate can use Vision."))}
 	let picked = choice(&app, input.all_users, input.users.clone()).await?;
 	if input.new_server_key && protocol != "shadowsocks" {return Err(Failure::bad("Only a shadowsocks inbound has a server key."))}
 	if input.new_server_key && app.keys.is_none() {return Err(Failure::new(StatusCode::SERVICE_UNAVAILABLE, "keys_missing", "The key file is missing."))}
@@ -359,7 +373,11 @@ pub async fn edit(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, P
 	let object = inbound.as_object_mut().ok_or_else(|| Failure::internal("an Xray inbound is not an object"))?;
 	let (old_decoy, old_tls) = (object.get("decoy").and_then(Value::as_str).unwrap_or_default().to_string(), object.get("tls").cloned());
 	match tls {Some(tls) => {object.insert("tls".into(), tls);} None => {object.remove("tls");}}
-	if protocol != "shadowsocks" {
+	let old_ws = object.remove("ws");
+	if let Some(path) = &input.ws_path {
+		object.insert("ws".into(), json!({"path": path}));
+		object.remove("decoy");
+	} else if protocol != "shadowsocks" {
 		let decoy = decoy_ok(input.decoy.clone().or_else(|| object.get("decoy").and_then(Value::as_str).map(str::to_string)).or(node_default))?;
 		object.insert("decoy".into(), json!(decoy));
 	}
@@ -367,6 +385,7 @@ pub async fn edit(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, P
 	if let Some(key) = &new_key {object.insert("server_key".into(), json!(key));}
 	let mut changed = vec![format!("listen {before} -> {listen}")];
 	if object.get("tls").cloned() != old_tls {changed.push("cert/key changed".into())}
+	if object.get("ws") != old_ws.as_ref() {changed.push("websocket path changed".into())}
 	let decoy = object.get("decoy").and_then(Value::as_str).unwrap_or_default().to_string();
 	if decoy != old_decoy {changed.push(format!("decoy {old_decoy:?} -> {decoy:?}"))}
 	if host != old_host {changed.push(format!("host {old_host:?} -> {host:?}"))}
@@ -375,7 +394,7 @@ pub async fn edit(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, P
 	let sealed = new_key.as_ref().and_then(|key| app.keys.as_ref().map(|keys| keys.seal_secret(&[0; 16], &server_label(&tag), key.as_bytes())));
 	// The credentials the node is given come from the panel's choice, so it is stored before the apply and put back when the node refuses.
 	let (old_users, old_vision, wanted_users, wanted_vision) = app.db.call({
-		let (tag, picked, wants) = (tag.clone(), picked.clone(), input.vision);
+		let (tag, picked, wants) = (tag.clone(), picked.clone(), if input.ws_path.is_some() {Some(false)} else {input.vision});
 		move |db| -> rusqlite::Result<_> {
 			let (all, vision): (bool, bool) = db.query_row("select all_users, vision from xray_inbounds where tag = ?", [&tag], |row| Ok((row.get(0)?, row.get(1)?)))?;
 			let old = if all {None} else {Some(db.prepare("select user_id from xray_inbound_users where tag = ? order by user_id")?.query_map([&tag], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?)};
@@ -454,6 +473,9 @@ pub async fn links(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, 
 		let secret = keys.open_secret(&user.record_id, &format!("xray:{tag}"), &sealed).and_then(|plain| String::from_utf8(plain).ok()).ok_or_else(|| Failure::internal("an Xray secret does not open"))?;
 		let host = host_of(&app, &document, &own).await;
 		if host.is_empty() {return Err(Failure::conflict("No host to put in links: set the node's public_addresses, the panel's node host or the inbound's host."))}
+		// The web server in front of a WebSocket inbound answers on 443, and the inbound's own port is not reachable from outside.
+		let ws = inbound["ws"]["path"].as_str();
+		let port = if ws.is_some() {"443".to_string()} else {port};
 		let address = if host.contains(':') {format!("[{host}]:{port}")} else {format!("{host}:{port}")};
 		let escape = |text: &str| -> String {text.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {(byte as char).to_string()} else {format!("%{byte:02X}")}).collect()};
 		let name = escape(&format!("{provider} {tag}"));
@@ -461,6 +483,7 @@ pub async fn links(State(app): State<Arc<App>>, Extension(ctx): Extension<Ctx>, 
 		let sni = inbound["tls"]["name"].as_str().filter(|_| inbound["tls"]["self_signed"] == true).map_or(host.clone(), str::to_string);
 		let pcs = pin.as_ref().map_or(String::new(), |pin| format!("&pcs={pin}"));
 		let link = match protocol.as_str() {
+			"vless" if ws.is_some() => format!("vless://{secret}@{address}?encryption=none&security=tls&sni={host}&type=ws&host={host}&path={}#{name}", escape(ws.unwrap_or_default())),
 			"vless" => format!("vless://{secret}@{address}?encryption=none&security=tls&sni={sni}&type=tcp{}{pcs}#{name}", if vision {"&flow=xtls-rprx-vision"} else {""}),
 			"trojan" => format!("trojan://{secret}@{address}?security=tls&sni={sni}&type=tcp{pcs}#{name}"),
 			// The userinfo of a 2022 cipher is the method and the password in the clear, and the password of a multi-user server is its key and the user's, each escaped.

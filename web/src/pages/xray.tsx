@@ -6,11 +6,14 @@ import {Copyable, ErrorNote, Mark, Qr, useGuard, useLoad, useP} from "../kit.tsx
 const PROTOCOLS = ["vless", "trojan", "shadowsocks"] as const;
 export type XrayState = {installed: boolean, release?: string | null, inbounds: ({tag: string, managed: boolean} & Partial<XrayInbound>)[]};
 
-// The address part of a listen value, "0.0.0.0:8443" or "[::]:8443". Every address is shown as empty, as create leaves it out.
-const listenAddress = (listen: string) => { const address = listen.slice(0, listen.lastIndexOf(":")).replace(/^\[|\]$/g, ""); return address === "0.0.0.0" ? "" : address; };
+// The address part of a listen value, "0.0.0.0:8443" or "[::]:8443". The address create picks when it is left out is shown as empty.
+const listenAddress = (listen: string) => { const address = listen.slice(0, listen.lastIndexOf(":")).replace(/^\[|\]$/g, ""); return address === "0.0.0.0" || address === "127.0.0.1" ? "" : address; };
 
 // A port in the range the OS hands out to programs, so it does not look like a service somebody chose on purpose.
 const randomPort = () => 10000 + crypto.getRandomValues(new Uint32Array(1))[0]! % 50000;
+
+// 24 random characters: whoever does not know the path gets the website's own answer.
+const randomPath = () => `/${Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, "0")).join("")}`;
 
 // The add-on itself: whether the node has it, the inbounds the panel made with their edit action, and the one way to add an inbound. Editing replaces the sheet with the form, in the same place.
 export function XraySheet({xray, onAdd, onChanged}: {xray: XrayState, onAdd: () => void, onChanged?: () => void}) {
@@ -41,13 +44,13 @@ export function XraySheet({xray, onAdd, onChanged}: {xray: XrayState, onAdd: () 
 export function XrayForm({inbound, onClose, onDone}: {inbound?: XrayInbound, onClose: () => void, onDone: () => void}) {
 	const {t, number} = useP(), guard = useGuard(), toast = useToast();
 	const [protocol, setProtocol] = useState<string>(inbound?.protocol ?? "vless"), [tag, setTag] = useState(inbound?.tag ?? ""), [port, setPort] = useState<number | "">(() => inbound?.port ?? randomPort()), [listen, setListen] = useState(inbound ? listenAddress(inbound.listen) : ""), [cert, setCert] = useState(inbound?.cert ?? ""), [key, setKey] = useState(inbound?.key ?? ""), [host, setHost] = useState(inbound?.own_host ?? ""), [decoy, setDecoy] = useState(inbound?.decoy ?? ""), [newKey, setNewKey] = useState(false);
-	const [selfSigned, setSelfSigned] = useState(inbound ? inbound.self_signed : true), [tlsName, setTlsName] = useState(inbound?.tls_name ?? ""), [vision, setVision] = useState(inbound ? inbound.vision : true), [allUsers, setAllUsers] = useState(inbound?.all_users ?? true), [chosen, setChosen] = useState<number[]>(inbound?.users ?? []);
+	const [held, setHeld] = useState<"self" | "files" | "web">(!inbound || inbound.self_signed ? "self" : inbound.ws_path ? "web" : "files"), [wsPath, setWsPath] = useState(() => inbound?.ws_path ?? randomPath()), [tlsName, setTlsName] = useState(inbound?.tls_name ?? ""), [vision, setVision] = useState(inbound ? inbound.vision : true), [allUsers, setAllUsers] = useState(inbound?.all_users ?? true), [chosen, setChosen] = useState<number[]>(inbound?.users ?? []);
 	const people = useLoad(() => api("get", "/users"), []).data?.users ?? [];
-	const [busy, setBusy] = useState(false), [error, setError] = useState<unknown>(null), [review, setReview] = useState(false), tls = protocol !== "shadowsocks";
-	const missing = !tag.trim() ? "xray.needTag" as const : port === "" ? "xray.needPort" as const : tls && !selfSigned && (!cert.trim() || !key.trim()) ? "xray.needCert" as const : !allUsers && chosen.length === 0 ? "xray.needUsers" as const : null;
-	const linksChange = !!inbound && (port !== inbound.port || host.trim() !== inbound.own_host || newKey);
-	const hardened = protocol === "vless" && vision;
-	const body = {port: port === "" ? 0 : port, listen: listen.trim() || null, cert: tls && !selfSigned ? cert.trim() : null, key: tls && !selfSigned ? key.trim() : null, self_signed: tls ? selfSigned : null, name: tls && selfSigned ? tlsName.trim() || null : null, vision: protocol === "vless" ? vision : null, all_users: allUsers, users: allUsers ? null : chosen, host: host.trim() || null, decoy: tls ? decoy.trim() || null : null};
+	const [busy, setBusy] = useState(false), [error, setError] = useState<unknown>(null), [review, setReview] = useState(false), web = protocol === "vless" && held === "web", tls = protocol !== "shadowsocks" && !web, selfSigned = held !== "files";
+	const missing = !tag.trim() ? "xray.needTag" as const : port === "" ? "xray.needPort" as const : tls && !selfSigned && (!cert.trim() || !key.trim()) ? "xray.needCert" as const : web && !wsPath.trim() ? "xray.needPath" as const : !allUsers && chosen.length === 0 ? "xray.needUsers" as const : null;
+	const linksChange = !!inbound && ((web ? wsPath.trim() : null) !== (inbound.ws_path ?? null) || !web && port !== inbound.port || host.trim() !== inbound.own_host || newKey);
+	const hardened = web || protocol === "vless" && vision;
+	const body = {port: port === "" ? 0 : port, listen: listen.trim() || null, cert: tls && !selfSigned ? cert.trim() : null, key: tls && !selfSigned ? key.trim() : null, self_signed: tls ? selfSigned : null, name: tls && selfSigned ? tlsName.trim() || null : null, vision: protocol === "vless" && !web ? vision : null, ws_path: web ? wsPath.trim() : null, all_users: allUsers, users: allUsers ? null : chosen, host: host.trim() || null, decoy: tls ? decoy.trim() || null : null};
 	const apply = async () => {
 		setBusy(true);
 		setError(null);
@@ -74,17 +77,18 @@ export function XrayForm({inbound, onClose, onDone}: {inbound?: XrayInbound, onC
 			</fieldset>}
 			<div className="p-pair">
 				{!inbound && <TextField label={t("config.col.tag")} hint={t("xray.tagHint")} value={tag} onChange={value => setTag(value.toLowerCase())} technical required/>}
-				<NumberField label={t("xray.port")} hint={t("xray.portHint")} unit={tls ? "TCP" : "TCP+UDP"} min={1} max={65535} value={port} onChange={setPort}/>
-				<TextField label={t("xray.listen")} hint={t("xray.listenHint")} placeholder="0.0.0.0" value={listen} onChange={setListen} technical optional/>
+				<NumberField label={t("xray.port")} hint={t(web ? "xray.portWebHint" : "xray.portHint")} unit={protocol === "shadowsocks" ? "TCP+UDP" : "TCP"} min={1} max={65535} value={port} onChange={setPort}/>
+				<TextField label={t("xray.listen")} hint={t(web ? "xray.listenWebHint" : "xray.listenHint")} placeholder={web ? "127.0.0.1" : "0.0.0.0"} value={listen} onChange={setListen} technical optional/>
 			</div>
-			{tls && <fieldset className="p-choices">
+			{protocol !== "shadowsocks" && <fieldset className="p-choices">
 				<legend className="vw-label">{t("xray.certMode")}</legend>
-				{([true, false] as const).map(value => <label key={String(value)} className="p-choice"><input type="radio" name="xray-cert-mode" checked={selfSigned === value} onChange={() => setSelfSigned(value)}/><span className="p-choice-head">{t(value ? "xray.selfSigned" : "xray.certFiles")}{selfSigned === value && <Icon name="check"/>}</span><span>{t(value ? "xray.selfSignedBody" : "xray.certFilesBody")}</span></label>)}
+				{([["self", "xray.selfSigned", "xray.selfSignedBody"], ["files", "xray.certFiles", "xray.certFilesBody"], ["web", "xray.web", "xray.webBody"]] as const).filter(([value]) => value !== "web" || protocol === "vless").map(([value, name, detail]) => { const on = (web ? "web" : selfSigned ? "self" : "files") === value; return <label key={value} className="p-choice"><input type="radio" name="xray-cert-mode" checked={on} onChange={() => setHeld(value)}/><span className="p-choice-head">{t(name)}{on && <Icon name="check"/>}</span><span>{t(detail)}</span></label>; })}
 			</fieldset>}
+			{web && <TextField label={t("xray.wsPath")} hint={t("xray.wsPathHint")} value={wsPath} onChange={setWsPath} technical required/>}
 			{tls && selfSigned && <TextField label={t("xray.certName")} hint={t("xray.certNameHint")} value={tlsName} onChange={setTlsName} technical optional/>}
 			{tls && !selfSigned && <TextField label={t("xray.cert")} hint={t("xray.certHint")} placeholder="/etc/ssl/node/fullchain.pem" value={cert} onChange={setCert} technical required/>}
 			{tls && !selfSigned && <TextField label={t("xray.key")} placeholder="/etc/ssl/node/privkey.pem" value={key} onChange={setKey} technical required/>}
-			{protocol === "vless" && <Switch label={t("xray.vision")} hint={t("xray.visionHint")} checked={vision} onChange={setVision}/>}
+			{protocol === "vless" && !web && <Switch label={t("xray.vision")} hint={t("xray.visionHint")} checked={vision} onChange={setVision}/>}
 			<fieldset className="p-choices">
 				<legend className="vw-label">{t("xray.who")}</legend>
 				{([true, false] as const).map(value => <label key={String(value)} className="p-choice"><input type="radio" name="xray-who" checked={allUsers === value} onChange={() => setAllUsers(value)}/><span className="p-choice-head">{t(value ? "xray.whoAll" : "xray.whoSome")}{allUsers === value && <Icon name="check"/>}</span><span>{t(value ? "xray.whoAllBody" : "xray.whoSomeBody")}</span></label>)}
@@ -92,8 +96,8 @@ export function XrayForm({inbound, onClose, onDone}: {inbound?: XrayInbound, onC
 			{!allUsers && <div className="p-cluster" role="group" aria-label={t("xray.whoSome")}>{people.map(person => <Checkbox key={person.id} label={person.name} checked={chosen.includes(person.id)} onChange={on => setChosen(on ? [...chosen, person.id] : chosen.filter(id => id !== person.id))}/>)}</div>}
 			<TextField label={t("xray.host")} hint={t("xray.hostHint")} value={host} onChange={setHost} technical optional/>
 			{tls && <TextField label={t("xray.decoy")} hint={t(inbound ? "xray.decoyEditHint" : "xray.decoyHint")} placeholder="http://127.0.0.1:8080" value={decoy} onChange={setDecoy} technical optional/>}
-			{inbound && !tls && <Switch label={t("xray.newKey")} hint={t("xray.newKeyHint")} checked={newKey} onChange={setNewKey}/>}
-			{inbound ? <Banner tone={linksChange ? "warning" : "info"} title={t("xray.linksChangeTitle")}>{t("xray.linksChangeBody")}</Banner> : hardened ? <Banner tone="info" title={t("xray.hardenedTitle")}>{t("xray.hardenedBody")}</Banner> : <Banner tone="warning" title={t("xray.sharedTitle")}>{t("xray.sharedBody")}</Banner>}
+			{inbound && protocol === "shadowsocks" && <Switch label={t("xray.newKey")} hint={t("xray.newKeyHint")} checked={newKey} onChange={setNewKey}/>}
+			{inbound ? <Banner tone={linksChange ? "warning" : "info"} title={t("xray.linksChangeTitle")}>{t("xray.linksChangeBody")}</Banner> : hardened ? <Banner tone="info" title={t("xray.hardenedTitle")}>{t(web ? "xray.webSafeBody" : "xray.hardenedBody")}</Banner> : <Banner tone="warning" title={t("xray.sharedTitle")}>{t("xray.sharedBody")}</Banner>}
 			{!review && <ErrorNote error={error}/>}
 			<div className="p-form-foot"><Button variant="quiet" onClick={onClose}>{t("action.cancel")}</Button><Button type="submit" variant="primary" disabled={missing !== null}>{t("xray.review")}</Button></div>
 			{missing && <p className="vw-muted vw-small" role="status">{t(missing)}</p>}

@@ -2195,6 +2195,8 @@ export interface components {
             users?: number[] | null;
             /** @description vless only: whether every client carries the Vision flow. Left as it is when left out. A client app that holds an old link needs the new one. */
             vision?: boolean | null;
+            /** @description vless only, as on create. Left out, the inbound speaks TCP with a certificate of its own. */
+            ws_path?: string | null;
         };
         InboundIn: {
             /** @description false to serve only the users in `users`. Every user when left out. */
@@ -2221,6 +2223,8 @@ export interface components {
             users?: number[] | null;
             /** @description vless only: every client carries the Vision flow (`xtls-rprx-vision`). Off when left out. */
             vision?: boolean | null;
+            /** @description vless only: WebSocket on this path behind the operator's own web server, which holds the certificate on port 443 and passes the path to `port`. Takes no certificate, no decoy and no Vision. `listen` is a loopback address, 127.0.0.1 when left out, and links name port 443. */
+            ws_path?: string | null;
         };
         Inbounds: {
             inbounds: components["schemas"]["Inbound"][];
@@ -3598,7 +3602,7 @@ export interface components {
             port: number;
             /** @description vless, trojan or shadowsocks. */
             protocol: string;
-            /** @description "tls" or "none". */
+            /** @description "tls" or "none". A WebSocket inbound has "none": the web server in front of it holds the certificate. */
             security: string;
             /** @description Whether the node makes the certificate and its pin goes into links. */
             self_signed: boolean;
@@ -3608,6 +3612,8 @@ export interface components {
             users: number[];
             /** @description Whether the VLESS clients carry the Vision flow. */
             vision: boolean;
+            /** @description The WebSocket path of a vless inbound behind the operator's own web server. Links name that server's port 443. */
+            ws_path?: string | null;
         };
         XrayLink: {
             /** @description A secret, like the subscription link. */

@@ -9,6 +9,8 @@ users[].devices[].transport_secrets
 users[].proxy_password
 xray.inbounds[].clients[].secret
 xray.inbounds[].server_key
+# Written by the Vision switch of the inbound's form, for every client at once.
+xray.inbounds[].clients[].flow
 upstreams[].device_secret
 # Set from the fingerprint the operator confirmed on Other providers, never typed.
 upstreams[].signing_key

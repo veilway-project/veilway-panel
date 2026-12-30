@@ -1638,6 +1638,41 @@ async fn xray_inbounds_keep_a_credential_per_user_and_make_share_links() {
 }
 
 #[tokio::test]
+async fn a_websocket_xray_inbound_sits_behind_the_web_server_and_its_link_names_port_443() {
+	let mut document = node_document("10.66.0.1/24");
+	document["public_addresses"] = json!(["vpn.example.org"]);
+	let (fake, socket) = Fake::start(document).await;
+	let h = Harness::with_socket(Some(socket)).await;
+	let session = h.login("10.0.0.1").await;
+	h.configure(&session, json!({})).await;
+	*fake.status.lock().unwrap() = json!({"version": "0.0.0", "addons": {"xray": {"installed": true, "release": "v26.3.27"}}});
+	let (ann, _) = h.user(&session, "ann", json!({})).await;
+	assert_eq!(h.call(Method::POST, &format!("/p/api/users/{ann}/devices"), Some(&session), Some(json!({"name": "phone"})), "10.0.0.1").await.status, StatusCode::OK);
+	for bad in [json!({"protocol": "trojan"}), json!({"listen": "0.0.0.0"}), json!({"self_signed": true}), json!({"cert": "/a", "key": "/b"}), json!({"vision": true}), json!({"ws_path": "/short"}), json!({"ws_path": "/a-long-path?query"})] {
+		let mut body = json!({"tag": "web", "protocol": "vless", "port": 8446, "ws_path": "/a-long-random/path"});
+		body.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+		assert_eq!(h.call(Method::POST, "/p/api/xray/inbounds", Some(&session), Some(body), "10.0.0.1").await.status, StatusCode::BAD_REQUEST, "{bad}");
+	}
+	let made = h.call(Method::POST, "/p/api/xray/inbounds", Some(&session), Some(json!({"tag": "web", "protocol": "vless", "port": 8446, "ws_path": "/a-long-random/path"})), "10.0.0.1").await;
+	assert_eq!(made.status, StatusCode::OK, "{}", String::from_utf8_lossy(&made.body));
+	let inbound = fake.applied.lock().unwrap().last().unwrap()["xray"]["inbounds"][0].clone();
+	assert_eq!((inbound["listen"].clone(), inbound["ws"].clone(), inbound.get("tls").is_none(), inbound.get("decoy").is_none()), (json!("127.0.0.1:8446"), json!({"path": "/a-long-random/path"}), true, true));
+	let uuid = inbound["clients"][0]["secret"].as_str().unwrap().to_string();
+	let shown = h.call(Method::GET, "/p/api/xray", Some(&session), None, "10.0.0.1").await.json()["inbounds"][0].clone();
+	assert_eq!((shown["ws_path"].clone(), shown["certificate_missing"].clone()), (json!("/a-long-random/path"), json!(false)));
+	let link = h.call(Method::GET, &format!("/p/api/users/{ann}/xray"), Some(&session), None, "10.0.0.1").await.json()["links"][0]["link"].clone();
+	assert_eq!(link, json!(format!("vless://{uuid}@vpn.example.org:443?encryption=none&security=tls&sni=vpn.example.org&type=ws&host=vpn.example.org&path=%2Fa-long-random%2Fpath#Test%20Net%20web")));
+	let direct = h.call(Method::PATCH, "/p/api/xray/inbounds/web", Some(&session), Some(json!({"port": 8444, "self_signed": true, "decoy": "http://127.0.0.1:8080", "vision": true})), "10.0.0.1").await;
+	assert_eq!(direct.status, StatusCode::OK, "{}", String::from_utf8_lossy(&direct.body));
+	let inbound = fake.applied.lock().unwrap().last().unwrap()["xray"]["inbounds"][0].clone();
+	assert_eq!((inbound["listen"].clone(), inbound.get("ws").is_none(), inbound["decoy"].clone(), inbound["clients"][0]["flow"].clone()), (json!("0.0.0.0:8444"), true, json!("http://127.0.0.1:8080"), json!("xtls-rprx-vision")));
+	let back = h.call(Method::PATCH, "/p/api/xray/inbounds/web", Some(&session), Some(json!({"port": 8446, "ws_path": "/another-long-path"})), "10.0.0.1").await;
+	assert_eq!(back.status, StatusCode::OK, "{}", String::from_utf8_lossy(&back.body));
+	let inbound = fake.applied.lock().unwrap().last().unwrap()["xray"]["inbounds"][0].clone();
+	assert_eq!((inbound["ws"]["path"].clone(), inbound.get("tls").is_none(), inbound.get("decoy").is_none(), inbound["clients"][0].get("flow").is_none(), inbound["clients"][0]["secret"].clone()), (json!("/another-long-path"), true, true, true, json!(uuid)), "Vision goes with the TLS connection it needs, and the credential stays");
+}
+
+#[tokio::test]
 async fn an_xray_inbound_serves_chosen_users_with_a_self_signed_pin_and_vision() {
 	let mut document = node_document("10.66.0.1/24");
 	document["public_addresses"] = json!(["vpn.example.org"]);
